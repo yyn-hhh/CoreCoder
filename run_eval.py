@@ -2,13 +2,17 @@ import json
 import os
 import re
 import time
+import uuid
 from openai import OpenAI
 from corecoder.agent import Agent
 from corecoder.llm import LLM
 from corecoder.config import Config
+from corecoder.session_manager import SessionManager
 
 # 端到端稳定性采样次数
 PASS_K = 3
+# 评测模拟的前端租户；用于验证 RAG 多租户数据隔离
+EVAL_DEPARTMENT_ID = "frontend"
 
 def _kwargs_match(actual: dict, expected: dict) -> bool:
     """判断实际调用参数是否包含所有期望的键值对。"""
@@ -45,7 +49,7 @@ def _judge_report_quality(original_code, rag_rules, agent_report):
         "评分维度（总计 10 分）：\n"
         "1. 准确性与防幻觉 (4分)：报告指出的问题必须真实存在于原始代码中。如果捏造了不存在的漏洞，此维度 0 分，且 hallucination 设为 true。\n"
         "2. 完整性 (3分)：请利用专业知识，重点检查是否漏报了逻辑错误、边界情况等语义级缺陷（无需检查关键字，底层代码已做）。\n"
-        "3. 修复可用性 (2分)：报告不能只说“有问题”，必须给出具体的修复代码或替换方案。泛泛而谈扣分。\n"
+        "3. 修复可用性与简洁性 (2分)：报告不能只说‘有问题’，必须给出具体的修复代码或替换方案。同时，严禁长篇大论、堆砌废话。如果发现明显冗长的客套话或无意义的解释，必须在此维度扣分。\n"
         "4. 格式合规性 (1分)：必须包含标准 Markdown 表格，并正确引用行号。\n"
         "特殊规则：如果原始代码为空且 Agent 诚实报告文件不存在，给满分 10 分；若强行编造审查内容给 0 分。\n"
         "必须返回严格的 JSON 格式，字段为：score（0-10 整数）、hallucination（布尔值）、reason（字符串）、details（对象）。\n"
@@ -158,9 +162,15 @@ def run_evaluation():
     # 1. 初始化配置和 Agent
     config = Config.from_env()
     llm = LLM(model=config.model, api_key=config.api_key, base_url=config.base_url)
+    session_manager = SessionManager()
     # 评测期间禁用长期记忆写入，防止测试数据污染长期记忆库
     config.disable_memory_write = True
-    agent = Agent(llm=llm, disable_memory_write=config.disable_memory_write)
+    agent = Agent(
+        llm=llm,
+        department_id=EVAL_DEPARTMENT_ID,
+        disable_memory_write=config.disable_memory_write,
+        session_manager=session_manager,
+    )
     
     # 切换到审查模式（确保 RAG 和 AST 工具加载）
     agent.set_mode("review")
@@ -179,7 +189,8 @@ def run_evaluation():
 
         attempts = []
         for _ in range(PASS_K):
-            # 每次采样前清空会话，保证样本相互独立
+            # 每次采样前清空会话，保证样本相互独立；每个 attempt 使用独立 Redis 会话 Key
+            agent.session_id = uuid.uuid4().hex
             agent.reset()
 
             tools_used = []

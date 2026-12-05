@@ -5,6 +5,14 @@ from dotenv import load_dotenv
 from openai import OpenAI
 from rank_bm25 import BM25Okapi
 
+from qdrant_client.models import (
+    Distance,
+    FieldCondition,
+    Filter,
+    MatchValue,
+    VectorParams,
+)
+
 from .base import Tool
 from .qdrant_shared import get_qdrant_client
 
@@ -20,6 +28,43 @@ _CANDIDATE_LIMIT = 10
 _MAX_RESULTS = 4
 # 向量相似度阈值底线
 _SCORE_THRESHOLD = 0.6
+# 公共规范标识，所有租户都能命中
+_DEPARTMENT_ALL = "ALL"
+
+# 多租户打标：与 build_rag.py 保持一致；未识别的非规则行按公共规范处理
+_RULE_DEPARTMENTS = {
+    1: "ALL",
+    2: "backend",
+    3: "backend",
+    4: "ALL",
+    5: "frontend",
+    6: "ALL",
+    7: "ALL",
+    8: "ALL",
+    9: "ALL",
+    10: "backend",
+    11: "backend",
+    12: "backend",
+    13: "backend",
+    14: "ALL",
+    15: "backend",
+    16: "ALL",
+    17: "ALL",
+    18: "backend",
+    19: "ALL",
+    20: "ALL",
+    21: "ALL",
+    22: "ALL",
+    23: "ALL",
+    24: "ALL",
+    25: "ALL",
+}
+
+
+def _department_for_line(line: str) -> str:
+    """根据规则编号返回部门标签；未识别编号的非规则行默认 ALL。"""
+    match = re.match(r"^\s*(\d+)\.\s", line)
+    return _RULE_DEPARTMENTS.get(int(match.group(1)) if match else None, _DEPARTMENT_ALL)
 
 
 class RAGSearchTool(Tool):
@@ -33,17 +78,22 @@ class RAGSearchTool(Tool):
         "required": ["query"]
     }
 
-    def __init__(self):
+    def __init__(self, department_id: str = _DEPARTMENT_ALL):
+        self.department_id = department_id if department_id else _DEPARTMENT_ALL
         # BM25 索引在初始化时构建，避免在线检索时第一次调用才分词建索引
+        self.bm25 = None
+        self.bm25_corpus = []
+        self.bm25_items = []
         self._init_bm25_index()
 
     def _init_bm25_index(self):
-        """读取本地规范并按句切块，用 jieba 分词后构建离线 BM25 索引。"""
+        """读取本地规范并按行切块，用 jieba 分词后构建多租户 BM25 索引。"""
         rules_path = os.path.join(
             os.path.dirname(os.path.dirname(__file__)), "coding_rules.txt"
         )
         self.bm25 = None
         self.bm25_corpus = []
+        self.bm25_items = []
 
         if not os.path.exists(rules_path):
             return
@@ -60,19 +110,24 @@ class RAGSearchTool(Tool):
         try:
             with open(rules_path, "r", encoding="utf-8") as f:
                 lines = f.readlines()
-            # 按换行符切分并过滤空行 / Markdown 标题，保证每条规范是完整行
-            self.bm25_corpus = []
+            # 按行切分，过滤空行 / Markdown 标题，并记录每行的部门归属
             for line in lines:
                 line = line.strip()
-                if line and not line.startswith("#"):
-                    self.bm25_corpus.append(line)
+                if not line or line.startswith("#"):
+                    continue
+                self.bm25_items.append({
+                    "text": line,
+                    "department_id": _department_for_line(line),
+                })
+                self.bm25_corpus.append(line)
             # 使用 jieba 分词，兼容中英文和代码符号
-            tokenized_corpus = [jieba.lcut(chunk) for chunk in self.bm25_corpus]
+            tokenized_corpus = [jieba.lcut(item["text"]) for item in self.bm25_items]
             self.bm25 = BM25Okapi(tokenized_corpus)
         except Exception as e:
             print(f"[RAGSearchTool] BM25 索引构建失败: {e}")
             self.bm25 = None
             self.bm25_corpus = []
+            self.bm25_items = []
 
     def execute(self, query: str) -> str:
         api_key = os.getenv("OPENAI_API_KEY", "")
@@ -104,11 +159,23 @@ class RAGSearchTool(Tool):
         vector_hits = []
         bm25_hits = []
 
-        # --- 2. 执行向量检索（带阈值过滤） ---
+        # 多租户过滤：只允许当前部门或公共规范（ALL）
+        department_filter = Filter(
+            should=[
+                FieldCondition(
+                    key="department_id",
+                    match=MatchValue(value=value),
+                )
+                for value in (self.department_id, _DEPARTMENT_ALL)
+            ]
+        )
+
+        # --- 2. 执行向量检索（带阈值与租户过滤） ---
         try:
             search_result = qdrant.query_points(
                 collection_name="coding_rules",
                 query=query_vector,
+                query_filter=department_filter,
                 limit=_CANDIDATE_LIMIT
             )
             hits = search_result.points
@@ -116,24 +183,29 @@ class RAGSearchTool(Tool):
             hits = qdrant.search(
                 collection_name="coding_rules",
                 query_vector=query_vector,
+                query_filter=department_filter,
                 limit=_CANDIDATE_LIMIT
             )
 
         # 过滤掉低于阈值的向量命中
         for hit in hits:
-            if getattr(hit, "score", 0) >= _SCORE_THRESHOLD:
-                vector_hits.append(hit.payload.get("text", ""))
+            if getattr(hit, "score", 0) >= _SCORE_THRESHOLD and hit.payload.get("text"):
+                vector_hits.append(hit.payload["text"])
 
-        # --- 3. 执行 BM25 检索（带零分过滤） ---
-        if self.bm25 and self.bm25_corpus:
+        # --- 3. 执行 BM25 检索（带零分与租户过滤） ---
+        if self.bm25 and self.bm25_items:
             bm25_scores = self.bm25.get_scores(query_tokens)
-            # 获取得分大于 0 的索引，并按分数降序排序
-            valid_indices = [i for i, score in enumerate(bm25_scores) if score > 0]
+            # 只保留当前部门/公共规范且得分大于 0 的索引
+            valid_indices = [
+                i for i, score in enumerate(bm25_scores)
+                if score > 0
+                and self.bm25_items[i]["department_id"] in (self.department_id, _DEPARTMENT_ALL)
+            ]
             valid_indices.sort(key=lambda i: bm25_scores[i], reverse=True)
 
             # 截取 Top-CANDIDATE_LIMIT
             for idx in valid_indices[:_CANDIDATE_LIMIT]:
-                bm25_hits.append(self.bm25_corpus[idx])
+                bm25_hits.append(self.bm25_items[idx]["text"])
 
         # --- 4. 防呆拦截：双路全空 ---
         if not vector_hits and not bm25_hits:

@@ -3,6 +3,7 @@
 import sys
 import os
 import argparse
+import uuid
 
 from rich.console import Console
 from rich.markdown import Markdown
@@ -15,6 +16,7 @@ from .agent import Agent
 from .llm import LLM, LiteLLM
 from .config import Config
 from .session import save_session, load_session, list_sessions
+from .session_manager import SessionManager
 from . import __version__
 from .tools.mcp_tool import MCPTool
 
@@ -71,13 +73,22 @@ def main():
         temperature=config.temperature,
         max_tokens=config.max_tokens,
     )
-    agent = Agent(llm=llm, max_context_tokens=config.max_context_tokens)
+    # 无状态会话：每次启动生成唯一 session_id，上下文统一存 Redis
+    session_manager = SessionManager()
+    session_id = uuid.uuid4().hex
+    agent = Agent(
+        llm=llm,
+        max_context_tokens=config.max_context_tokens,
+        session_id=session_id,
+        session_manager=session_manager,
+    )
 
     # resume saved session
     if args.resume:
         loaded = load_session(args.resume)
         if loaded:
             agent.messages, loaded_model = loaded
+            agent._save_messages()
             # restore the model from the saved session unless overridden by CLI
             if not args.model:
                 agent.llm.model = loaded_model
@@ -159,12 +170,19 @@ def _repl(agent: Agent, config: Config):
 
         # built-in commands
         if user_input.lower() in ("quit", "exit", "/quit", "/exit"):
+            # 本地模式不依赖 Redis，退出前自动落盘到本地 session 文件
+            if getattr(agent.session_manager, "is_redis_mode", False) is False:
+                if agent.messages:
+                    sid = save_session(agent.messages, config.model)
+                    console.print(f"[green]会话已自动保存: {sid}[/green]")
             break
         if user_input == "/help":
             _show_help()
             continue
         if user_input == "/reset":
             agent.reset()
+            # 重置后切换新的会话 Key，彻底隔离本次会话
+            agent.session_id = uuid.uuid4().hex
             console.print("[yellow]Conversation reset.[/yellow]")
             continue
         if user_input == "/tokens":

@@ -17,6 +17,7 @@ from .tools import ALL_TOOLS
 from .tools.base import Tool
 from .tools.agent import AgentTool
 from .tools.memory_tool import MemoryManager
+from .tools.rag_tool import RAGSearchTool
 from .prompt import system_prompt
 from .context import ContextManager
 from rich.console import Console
@@ -31,14 +32,25 @@ class Agent:
         max_context_tokens: int = 128_000,
         max_rounds: int = 50,
         disable_memory_write: bool = False,
+        department_id: str = "ALL",
+        session_id: str | None = None,
+        session_manager=None,
     ):
         self.llm = llm
-        self.tools = tools if tools is not None else ALL_TOOLS
-        self._tool_by_name = {t.name: t for t in self.tools}
-        self.messages: list[dict] = []
+        self.session_id = session_id
+        self.session_manager = session_manager
         self.context = ContextManager(max_tokens=max_context_tokens)
         self.max_rounds = max_rounds
         self.disable_memory_write = disable_memory_write
+        self.department_id = department_id if department_id else "ALL"
+        # RAG 工具按租户实例化，避免共享 ALL_TOOLS 中的全局实例导致部门串数据
+        resolved_tools = list(tools if tools is not None else ALL_TOOLS)
+        self.tools = []
+        for tool in resolved_tools:
+            if isinstance(tool, RAGSearchTool):
+                tool = RAGSearchTool(department_id=self.department_id)
+            self.tools.append(tool)
+        self._tool_by_name = {t.name: t for t in self.tools}
         self._system = system_prompt(self.tools)
         self._system_override = None
 
@@ -79,6 +91,30 @@ class Agent:
     def _tool_schemas(self) -> list[dict]:
         return [t.schema() for t in self.tools]
 
+    @property
+    def messages(self) -> list:
+        """惰性读取会话上下文；未加载时返回空列表，不依赖构造期内存初始化。"""
+        return getattr(self, "_messages", [])
+
+    @messages.setter
+    def messages(self, value):
+        self._messages = value
+
+    def _load_messages(self) -> list:
+        """本地模式仅用内存；云端模式按 session_id 从 Redis 加载历史上下文。"""
+        if not getattr(self.session_manager, "is_redis_mode", False):
+            return []
+        if self.session_id and self.session_manager is not None:
+            return self.session_manager.load_messages(self.session_id)
+        return []
+
+    def _save_messages(self):
+        """云端模式高频保存到 Redis；本地模式 no-op，退出时由 cli 调用 save_session 落盘。"""
+        if not getattr(self.session_manager, "is_redis_mode", False):
+            return
+        if self.session_id and self.session_manager is not None:
+            self.session_manager.save_messages(self.session_id, self.messages)
+
     def chat(
         self,
         user_input: str,
@@ -101,8 +137,12 @@ class Agent:
             reason = getattr(self.memory, "last_delete_message", "")
             return reason or "未找到需要删除的偏好记忆。"
 
+        # 无状态会话：开始处理前先从 Redis 加载本任务的上下文
+        self.messages = self._load_messages()
         self.messages.append({"role": "user", "content": user_input})
+        self._save_messages()
         self.context.maybe_compress(self.messages, self.llm)
+        self._save_messages()
 
         # 调用 LLM 前召回相关长期记忆，拼接到 System Prompt 末尾
         recalled_memory = self.memory.recall_memory(user_input)
@@ -120,12 +160,14 @@ class Agent:
             # no tool calls -> LLM is done, return text
             if not resp.tool_calls:
                 self.messages.append(resp.message)
+                self._save_messages()
                 self._maybe_save_memory(user_input, resp.content)
                 return resp.content
 
             # tool calls -> execute (parallel when multiple, like Claude Code's
             # StreamingToolExecutor which runs independent tools concurrently)
             self.messages.append(resp.message)
+            self._save_messages()
 
             try:
                 if len(resp.tool_calls) == 1:
@@ -151,14 +193,17 @@ class Agent:
                             "tool_call_id": tc.id,
                             "content": result,
                         })
+                self._save_messages()
             except KeyboardInterrupt:
                 # Ctrl+C mid-execution would leave the assistant tool_calls
                 # message without replies, poisoning the next request; backfill
                 self._answer_pending_tool_calls(resp.tool_calls)
+                self._save_messages()
                 raise
 
             # compress if tool outputs are big
             self.context.maybe_compress(self.messages, self.llm)
+            self._save_messages()
 
         return "(reached maximum tool-call rounds)"
 
@@ -264,8 +309,9 @@ class Agent:
                 })
 
     def reset(self):
-        """Clear conversation history."""
-        self.messages.clear()
+        """清空当前会话上下文（Redis 中同步清空）。"""
+        self.messages = []
+        self._save_messages()
 
     def close(self):
         """关闭 Agent 持有的资源。"""
@@ -273,5 +319,10 @@ class Agent:
             self.memory.close()
         except Exception as e:
             print(f"[Agent] 关闭长期记忆失败: {e}")
+        if getattr(self, "session_manager", None) is not None:
+            try:
+                self.session_manager.close()
+            except Exception as e:
+                print(f"[Agent] 关闭会话存储失败: {e}")
 
     # test: 测试 PR 审查功能

@@ -8,7 +8,9 @@
 - **12 个内置工具**：文件读写、命令执行、代码检索、Git Diff、AST 分析、RAG 规范检索等。
 - **代码审查模式**：`/review` 一键切换到专职代码审查提示词。
 - **RAG 规范检索**：按团队规范构建向量库，审查时自动检索 `coding_rules.txt`。
+- **多租户 RAG 隔离**：规范按 `department_id` 打标，向量与 BM25 检索只返回当前部门或 `ALL` 公共规范。
 - **长期记忆**：跨会话记住用户偏好与关键信息，自动召回、语义去重，支持按指令遗忘。
+- **无状态会话**：本地模式仅用内存 + 磁盘 session；配置 `REDIS_HOST` 后自动切换 Redis，支持高并发任务隔离。
 - **MCP 扩展**：运行时通过 `/mcp` 接入外部 MCP Server。
 - **自动化评测**：Pass@3 稳定性采样，自动生成 Markdown 评测报告；内置 RAG Hit@4 / MRR 检索质量评估。
 
@@ -70,6 +72,12 @@ OPENAI_API_KEY=你的APIKey
 | `CORECODER_MAX_CONTEXT` | 否 | 上下文上限，默认 `128000` |
 | `CORECODER_PROVIDER` | 否 | `openai` 或 `litellm` |
 | `DISABLE_MEMORY_WRITE` | 否 | 评测或调试时禁用长期记忆写入，默认 `false`；`run_eval.py` 启动时自动开启 |
+| `REDIS_HOST` | 否 | Redis 地址；不配置则进入本地模式（内存 + 磁盘 session） |
+| `REDIS_PORT` | 否 | Redis 端口，默认 `6379` |
+| `REDIS_DB` | 否 | Redis 库号，项目建议使用非 0 库，默认 `0` |
+| `REDIS_PASSWORD` | 否 | Redis 密码 |
+| `REDIS_URL` | 否 | 可选完整连接地址；云端模式仍以是否存在 `REDIS_HOST` 为准，库号以 URL 中 `/n` 为准 |
+| `REDIS_TTL_SECONDS` | 否 | 会话上下文 TTL，默认 `86400`（24 小时） |
 | `JUDGE_API_KEY` | 是* | 评测裁判专用 Key，与主 Agent Key 隔离使用 |
 | `JUDGE_BASE_URL` | 否 | 裁判 Base URL，默认 `https://api.siliconflow.cn/v1` |
 | `JUDGE_MODEL` | 否 | 裁判模型，默认 `Qwen/Qwen2.5-32B-Instruct` |
@@ -206,6 +214,8 @@ python -m corecoder.build_rag
 
 检索实现采用“混合检索”策略：Qdrant 向量召回按相似度 `>= 0.6` 过滤，BM25 按 `score > 0` 过滤；双路各取 Top-10 后使用 RRF（`k=60`）融合，最终返回 Top-4，供 Hit@4 / MRR 评估。
 
+规范在构建写入 Qdrant 时会打上 `department_id`：公共规范为 `ALL`，专属规范标记为 `frontend` / `backend`。在线检索时，向量路使用 Qdrant Filter 强制限定 `department_id in (当前部门, "ALL")`；BM25 路先按同一白名单过滤候选，再做 Top-N 截断。因此不同部门只能命中公共规范或本部门规范，避免同名制度互相污染。
+
 ## 10. 长期记忆（Long-term Memory）
 
 Agent 会在本地维护一份跨会话的长期记忆，用于记住用户偏好和关键信息：
@@ -215,6 +225,7 @@ Agent 会在本地维护一份跨会话的长期记忆，用于记住用户偏�
 - **自动召回**：每次调用 LLM 前，会用 BGE-M3 向量化当前输入，从 `long_term_memory` 集合检索相关记忆；相似度大于 `0.6` 的记忆会被拼接到 System Prompt 末尾，作为历史记忆参考。
 - **语义去重**：保存前先检索最相似的一条历史记忆，相似度大于 `0.9` 时跳过保存，避免重复写入。
 - **评测隔离**：`run_eval.py` 启动时会把 `Config.disable_memory_write` 设为 True，评测期间不写入任何长期记忆，避免测试数据污染。
+- **本地/云端双轨**：未配置 `REDIS_HOST` 时为本地模式，会话上下文只在内存，退出时 CLI 自动调用 `save_session` 落盘；配置 `REDIS_HOST` 后为云端模式，每次新增消息和上下文压缩都会写入 Redis（默认 TTL 24 小时），支持高并发任务隔离。
 - **按指令遗忘**：
   - 输入 `清空记忆` 或 `忘记一切`：清空全部长期记忆。
   - 输入 `忘记我关于XXX的偏好`：先由 LLM 提炼精准删除特征，再按向量相似度（`> 0.85`）检索删除；意图过于宽泛或匹配项超过 5 条时拒绝删除。
@@ -244,6 +255,7 @@ python run_eval.py
 评测流程（Pass@K 稳定性采样）：
 
 - 每个用例连续采样 3 次（`PASS_K = 3`），每次采样前自动 `agent.reset()`，保证样本相互独立。
+- 每次 attempt 生成唯一 `uuid4` 会话 ID，并注入 Redis `SessionManager`；RAG 评测默认模拟前端租户（`EVAL_DEPARTMENT_ID="frontend"`），只允许命中 `frontend` 或 `ALL` 规范。
 - 记录每次调用的工具轨迹、工具参数、总调用步骤数、连续重复调用（冗余）、工具熔断标记以及 RAG 实际召回的规范文本。
 - 每轮 attempt 按 `expected_rag_ids` 计算 Hit@4 与 MRR；三轮平均后写入 `rag_hit_rate` / `rag_mrr` / `rag_score`。
 - 每轮产出报告后调用独立裁判模型评估质量，裁判 Key/URL 使用 `JUDGE_API_KEY` / `JUDGE_BASE_URL`，需在 `.env` 中配置；Git Diff 等无直接代码文件的用例跳过裁判，默认给 7 分。
@@ -276,6 +288,7 @@ CoreCoder/
 │   ├── agent.py                 # Agent 主循环
 │   ├── cli.py                   # 命令行与 REPL
 │   ├── config.py                # .env 配置加载
+│   ├── session_manager.py        # Redis / 本地会话管理
 │   ├── llm.py                   # LLM 客户端
 │   ├── context.py               # 上下文压缩
 │   ├── prompt.py                # 系统提示词
@@ -342,6 +355,18 @@ python -m corecoder.build_rag
 **评测仍能召回旧记忆**
 
 本地 Qdrant 的 `delete_collection` 后立即重建可能残留旧 point；`clear_all_memory` 已改为额外遍历并按 point id 删除全部残留点。如果仍异常，可删除 `corecoder/qdrant_data/collection/long_term_memory/` 后重建。
+
+**本地模式与 Redis 模式怎么切换**
+
+不配置 `REDIS_HOST` 即为本地模式，上下文只存在内存，`quit` 退出时由 CLI 自动调用 `save_session` 保存到本地文件。在 `.env` 配置 `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` / `REDIS_DB` 后切换为云端模式，每次消息与压缩都会写入 Redis，默认 TTL 24 小时。
+
+**Redis 库号冲突**
+
+Redis 的不同 DB 是隔离命名空间，即使 Key 相同也不会互相覆盖。本项目建议使用 `REDIS_DB=1`，不会影响 0 号库中其他项目的数据。
+
+**虚拟机 Redis 连不上**
+
+依次检查 `bind`、`requirepass`、虚拟机防火墙和 VMware 网络模式；NAT 模式需要在 VMware NAT Settings 对 `6379` 做端口转发；宿主机测试使用 `redis://:密码@IP:6379/1`。
 
 **密钥安全问题**
 
