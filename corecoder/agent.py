@@ -35,6 +35,7 @@ class Agent:
         department_id: str = "ALL",
         session_id: str | None = None,
         session_manager=None,
+        user_id: str = "default_user",
     ):
         self.llm = llm
         self.session_id = session_id
@@ -43,6 +44,7 @@ class Agent:
         self.max_rounds = max_rounds
         self.disable_memory_write = disable_memory_write
         self.department_id = department_id if department_id else "ALL"
+        self.user_id = user_id if user_id else "default_user"
         # RAG 工具按租户实例化，避免共享 ALL_TOOLS 中的全局实例导致部门串数据
         resolved_tools = list(tools if tools is not None else ALL_TOOLS)
         self.tools = []
@@ -61,7 +63,11 @@ class Agent:
         llm_base_url = getattr(llm, "base_url", None) or getattr(
             getattr(llm, "client", None), "base_url", None
         )
-        self.memory = MemoryManager(api_key=llm_api_key, base_url=llm_base_url)
+        self.memory = MemoryManager(
+            api_key=llm_api_key,
+            base_url=llm_base_url,
+            user_id=self.user_id,
+        )
 
         # wire up sub-agent capability
         for t in self.tools:

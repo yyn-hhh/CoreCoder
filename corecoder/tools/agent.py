@@ -8,6 +8,8 @@ its own context window.
 The sub-agent runs to completion and returns a text summary.
 """
 
+import uuid
+
 from .base import Tool
 
 
@@ -46,6 +48,10 @@ class AgentTool(Tool):
             tools=[t for t in parent.tools if t.name != "agent"],  # no recursive agents
             max_context_tokens=parent.context.max_tokens,
             max_rounds=20,
+            department_id=getattr(parent, "department_id", "ALL"),
+            user_id=getattr(parent, "user_id", "default_user"),
+            session_id=uuid.uuid4().hex,
+            session_manager=getattr(parent, "session_manager", None),
         )
 
         try:

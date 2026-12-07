@@ -33,6 +33,7 @@ def _parse_args():
     p.add_argument("--api-key", help="API key (default: $OPENAI_API_KEY)")
     p.add_argument("-p", "--prompt", help="One-shot prompt (non-interactive mode)")
     p.add_argument("-r", "--resume", metavar="ID", help="Resume a saved session")
+    p.add_argument("--user-id", help="User ID for memory isolation (default: OS username)")
     p.add_argument("-v", "--version", action="version", version=f"%(prog)s {__version__}")
     return p.parse_args()
 
@@ -76,11 +77,18 @@ def main():
     # 无状态会话：每次启动生成唯一 session_id，上下文统一存 Redis
     session_manager = SessionManager()
     session_id = uuid.uuid4().hex
+    user_id = (
+        args.user_id
+        or os.getenv("USER")
+        or os.getenv("USERNAME")
+        or "default_user"
+    )
     agent = Agent(
         llm=llm,
         max_context_tokens=config.max_context_tokens,
         session_id=session_id,
         session_manager=session_manager,
+        user_id=user_id,
     )
 
     # resume saved session

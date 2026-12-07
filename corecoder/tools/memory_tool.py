@@ -12,7 +12,7 @@ import uuid
 
 from dotenv import load_dotenv
 from openai import OpenAI
-from qdrant_client.models import Distance, PointStruct, VectorParams
+from qdrant_client.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, VectorParams
 from .qdrant_shared import close_qdrant_client, get_qdrant_client
 
 load_dotenv()
@@ -34,9 +34,15 @@ _DELETE_MAX_MATCHES = 5
 class MemoryManager:
     """跨会话长期记忆管理器。"""
 
-    def __init__(self, api_key: str | None = None, base_url: str | None = None):
+    def __init__(
+        self,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        user_id: str = "default_user",
+    ):
         self.api_key = api_key or os.getenv("OPENAI_API_KEY", "")
         self.base_url = base_url or os.getenv("OPENAI_BASE_URL") or _DEFAULT_BASE_URL
+        self.user_id = user_id or "default_user"
         self._available = False
 
         # 没有 API Key 时无法向量化，直接禁用，不创建本地集合
@@ -49,6 +55,17 @@ class MemoryManager:
             self._available = True
         except Exception as e:
             print(f"[MemoryManager] 初始化失败，长期记忆功能已禁用: {e}")
+
+    def _user_filter(self) -> Filter:
+        """构造按 user_id 物理隔离的 Qdrant Filter。"""
+        return Filter(
+            must=[
+                FieldCondition(
+                    key="user_id",
+                    match=MatchValue(value=self.user_id),
+                )
+            ]
+        )
 
     def _ensure_collection(self):
         """确保 long_term_memory 集合存在。"""
@@ -66,20 +83,35 @@ class MemoryManager:
         res = client.embeddings.create(model=_EMBEDDING_MODEL, input=text)
         return res.data[0].embedding
 
-    def _search(self, query_vector: list[float], limit: int) -> list:
-        """向量检索集合，兼容新版 query_points 与旧版 search API。"""
+    def _search(
+        self,
+        query_vector: list[float],
+        limit: int,
+        query_filter: Filter | None = None,
+    ) -> list:
+        """向量检索集合，兼容新版 query_points 与旧版 search API，并支持租户过滤。"""
         try:
+            kwargs = {
+                "collection_name": _COLLECTION_NAME,
+                "query": query_vector,
+                "limit": limit,
+            }
+            if query_filter is not None:
+                kwargs["query_filter"] = query_filter
             search_result = self.qdrant.query_points(
-                collection_name=_COLLECTION_NAME,
-                query=query_vector,
-                limit=limit,
+                **kwargs
             )
             return search_result.points
         except AttributeError:
+            kwargs = {
+                "collection_name": _COLLECTION_NAME,
+                "query_vector": query_vector,
+                "limit": limit,
+            }
+            if query_filter is not None:
+                kwargs["query_filter"] = query_filter
             return self.qdrant.search(
-                collection_name=_COLLECTION_NAME,
-                query_vector=query_vector,
-                limit=limit,
+                **kwargs
             )
 
     def save_memory(self, text: str) -> bool:
@@ -89,7 +121,8 @@ class MemoryManager:
         try:
             # 只需向量化一次：先用向量检索最相似的一条历史记忆
             vector = self._embed(text)
-            hits = self._search(vector, limit=1)
+            # 去重检索也只查当前用户自己的记忆
+            hits = self._search(vector, limit=1, query_filter=self._user_filter())
             if hits:
                 hit = hits[0]
                 score = getattr(hit, "score", 0)
@@ -98,7 +131,11 @@ class MemoryManager:
                     print(f"♻️ [记忆已存在，跳过重复保存]: {duplicate}")
                     return False
 
-            point = PointStruct(id=str(uuid.uuid4()), vector=vector, payload={"text": text})
+            point = PointStruct(
+                id=str(uuid.uuid4()),
+                vector=vector,
+                payload={"text": text, "user_id": self.user_id},
+            )
             self.qdrant.upsert(collection_name=_COLLECTION_NAME, points=[point])
             print(f"🧠 [长期记忆已保存]: {text}")
             return True
@@ -112,7 +149,7 @@ class MemoryManager:
             return ""
         try:
             query_vector = self._embed(query)
-            hits = self._search(query_vector, limit)
+            hits = self._search(query_vector, limit, query_filter=self._user_filter())
 
             texts = [
                 hit.payload.get("text", "")
@@ -130,34 +167,38 @@ class MemoryManager:
             return ""
 
     def clear_all_memory(self) -> bool:
-        """全量清空长期记忆：删除集合后重建空表，返回是否执行成功。"""
+        """只清空当前 user_id 的长期记忆，不影响其他用户；返回是否执行成功。"""
         if not self._available:
             print("[MemoryManager] 长期记忆未启用，无法清空")
             return False
         try:
-            # 先删除整个集合，再重新创建，确保留下一个空的长期记忆集合
-            self.qdrant.delete_collection(collection_name=_COLLECTION_NAME)
-            self._ensure_collection()
-            # 本地 Qdrant 模式下，删除集合后立即重建可能残留旧数据；
-            # 额外遍历并按 point id 删除，确保集合真正为空
+            # 物理隔离：不能删除整个集合，否则会清掉其他用户；
+            # 遍历集合，只删除 payload.user_id 等于当前用户的 point
             offset = None
+            deleted_count = 0
             while True:
                 points, next_offset = self.qdrant.scroll(
                     collection_name=_COLLECTION_NAME,
                     limit=100,
                     offset=offset,
-                    with_payload=False,
+                    with_payload=True,
                     with_vectors=False,
                 )
-                if points:
+                user_point_ids = [
+                    p.id
+                    for p in points
+                    if (p.payload or {}).get("user_id") == self.user_id
+                ]
+                if user_point_ids:
                     self.qdrant.delete(
                         collection_name=_COLLECTION_NAME,
-                        points_selector=[p.id for p in points],
+                        points_selector=user_point_ids,
                     )
+                    deleted_count += len(user_point_ids)
                 if next_offset is None:
                     break
                 offset = next_offset
-            print("🗑️ [记忆已全部清空]")
+            print(f"🗑️ [已清空用户 {self.user_id} 的长期记忆]")
             return True
         except Exception as e:
             print(f"[MemoryManager] 清空记忆失败: {e}")
@@ -211,7 +252,7 @@ class MemoryManager:
         try:
             query_vector = self._embed(feature)
             # 取稍多结果再过滤，避免阈值较高时搜不到足够候选
-            hits = self._search(query_vector, limit=50)
+            hits = self._search(query_vector, limit=50, query_filter=self._user_filter())
             matched_ids = [
                 hit.id
                 for hit in hits

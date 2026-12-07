@@ -13,6 +13,8 @@ from corecoder.session_manager import SessionManager
 PASS_K = 3
 # 评测模拟的前端租户；用于验证 RAG 多租户数据隔离
 EVAL_DEPARTMENT_ID = "frontend"
+# 评测专用用户，长期记忆按该 user_id 物理隔离
+EVAL_USER_ID = "eval_frontend"
 
 def _kwargs_match(actual: dict, expected: dict) -> bool:
     """判断实际调用参数是否包含所有期望的键值对。"""
@@ -168,6 +170,7 @@ def run_evaluation():
     agent = Agent(
         llm=llm,
         department_id=EVAL_DEPARTMENT_ID,
+        user_id=EVAL_USER_ID,
         disable_memory_write=config.disable_memory_write,
         session_manager=session_manager,
     )
