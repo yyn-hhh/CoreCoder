@@ -21,7 +21,8 @@ _SESSION_KEY_PREFIX = "corecoder:session:"
 class SessionManager:
     """按 session_id 在 Redis 中保存/读取对话上下文。"""
 
-    def __init__(self):
+    def __init__(self, user_id: str = "default_user"):
+        self.user_id = user_id if user_id else "default_user"
         # 本地模式：未配置 REDIS_HOST 时仅使用内存上下文 + 磁盘 save_session
         self.is_redis_mode = bool(os.getenv("REDIS_HOST"))
         if _REDIS_URL:
@@ -36,7 +37,8 @@ class SessionManager:
             )
 
     def _key(self, session_id: str) -> str:
-        return f"{_SESSION_KEY_PREFIX}{session_id}"
+        # 多租户隔离：Key 必须包含 user_id，避免 session_id 冲突导致越权访问
+        return f"{_SESSION_KEY_PREFIX}{self.user_id}:{session_id}"
 
     def save_messages(self, session_id: str, messages: list):
         """将上下文序列化为 JSON 存入 Redis，并设置 TTL 过期时间。"""

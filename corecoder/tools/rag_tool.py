@@ -1,5 +1,6 @@
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 import jieba
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -149,13 +150,6 @@ class RAGSearchTool(Tool):
         # A. Query 分词（供 BM25 使用）
         query_tokens = jieba.lcut(query)
 
-        # B. Query 向量化（供 Qdrant 使用）
-        try:
-            res = client.embeddings.create(model="BAAI/bge-m3", input=query)
-            query_vector = res.data[0].embedding
-        except Exception as e:
-            return f"向量化失败: {e}"
-
         vector_hits = []
         bm25_hits = []
 
@@ -170,42 +164,62 @@ class RAGSearchTool(Tool):
             ]
         )
 
-        # --- 2. 执行向量检索（带阈值与租户过滤） ---
-        try:
-            search_result = qdrant.query_points(
-                collection_name="coding_rules",
-                query=query_vector,
-                query_filter=department_filter,
-                limit=_CANDIDATE_LIMIT
-            )
-            hits = search_result.points
-        except AttributeError:
-            hits = qdrant.search(
-                collection_name="coding_rules",
-                query_vector=query_vector,
-                query_filter=department_filter,
-                limit=_CANDIDATE_LIMIT
-            )
+        # --- 2. 并发双路召回：向量路与 BM25 路各占一个线程 ---
+        def _vector_task():
+            """向量路：向量化 + Qdrant 检索 + 阈值/租户过滤。"""
+            try:
+                res = client.embeddings.create(model="BAAI/bge-m3", input=query)
+                query_vector = res.data[0].embedding
+                try:
+                    search_result = qdrant.query_points(
+                        collection_name="coding_rules",
+                        query=query_vector,
+                        query_filter=department_filter,
+                        limit=_CANDIDATE_LIMIT
+                    )
+                    hits = search_result.points
+                except AttributeError:
+                    hits = qdrant.search(
+                        collection_name="coding_rules",
+                        query_vector=query_vector,
+                        query_filter=department_filter,
+                        limit=_CANDIDATE_LIMIT
+                    )
+                return [
+                    hit.payload["text"]
+                    for hit in hits
+                    if getattr(hit, "score", 0) >= _SCORE_THRESHOLD and hit.payload.get("text")
+                ]
+            except Exception as e:
+                print(f"[RAGSearchTool] 向量路检索失败，不影响 BM25 路: {e}")
+                return []
 
-        # 过滤掉低于阈值的向量命中
-        for hit in hits:
-            if getattr(hit, "score", 0) >= _SCORE_THRESHOLD and hit.payload.get("text"):
-                vector_hits.append(hit.payload["text"])
+        def _bm25_task():
+            """BM25 路：打分 + 租户白名单过滤 + Top-N 截断。"""
+            try:
+                if not self.bm25 or not self.bm25_items:
+                    return []
+                bm25_scores = self.bm25.get_scores(query_tokens)
+                valid_indices = [
+                    i for i, score in enumerate(bm25_scores)
+                    if score > 0
+                    and self.bm25_items[i]["department_id"] in (self.department_id, _DEPARTMENT_ALL)
+                ]
+                valid_indices.sort(key=lambda i: bm25_scores[i], reverse=True)
+                return [
+                    self.bm25_items[idx]["text"]
+                    for idx in valid_indices[:_CANDIDATE_LIMIT]
+                ]
+            except Exception as e:
+                print(f"[RAGSearchTool] BM25 路检索失败: {e}")
+                return []
 
-        # --- 3. 执行 BM25 检索（带零分与租户过滤） ---
-        if self.bm25 and self.bm25_items:
-            bm25_scores = self.bm25.get_scores(query_tokens)
-            # 只保留当前部门/公共规范且得分大于 0 的索引
-            valid_indices = [
-                i for i, score in enumerate(bm25_scores)
-                if score > 0
-                and self.bm25_items[i]["department_id"] in (self.department_id, _DEPARTMENT_ALL)
-            ]
-            valid_indices.sort(key=lambda i: bm25_scores[i], reverse=True)
-
-            # 截取 Top-CANDIDATE_LIMIT
-            for idx in valid_indices[:_CANDIDATE_LIMIT]:
-                bm25_hits.append(self.bm25_items[idx]["text"])
+        # 主线程提交两个任务并等待两路结果，拿到后才做 RRF 融合
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            vector_future = pool.submit(_vector_task)
+            bm25_future = pool.submit(_bm25_task)
+            vector_hits = vector_future.result()
+            bm25_hits = bm25_future.result()
 
         # --- 4. 防呆拦截：双路全空 ---
         if not vector_hits and not bm25_hits:

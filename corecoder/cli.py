@@ -75,14 +75,14 @@ def main():
         max_tokens=config.max_tokens,
     )
     # 无状态会话：每次启动生成唯一 session_id，上下文统一存 Redis
-    session_manager = SessionManager()
-    session_id = uuid.uuid4().hex
     user_id = (
         args.user_id
         or os.getenv("USER")
         or os.getenv("USERNAME")
         or "default_user"
     )
+    session_manager = SessionManager(user_id=user_id)
+    session_id = uuid.uuid4().hex
     agent = Agent(
         llm=llm,
         max_context_tokens=config.max_context_tokens,

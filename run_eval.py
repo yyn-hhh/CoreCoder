@@ -164,7 +164,7 @@ def run_evaluation():
     # 1. 初始化配置和 Agent
     config = Config.from_env()
     llm = LLM(model=config.model, api_key=config.api_key, base_url=config.base_url)
-    session_manager = SessionManager()
+    session_manager = SessionManager(user_id=EVAL_USER_ID)
     # 评测期间禁用长期记忆写入，防止测试数据污染长期记忆库
     config.disable_memory_write = True
     agent = Agent(
