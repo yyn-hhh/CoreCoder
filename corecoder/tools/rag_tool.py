@@ -16,6 +16,7 @@ from qdrant_client.models import (
 
 from .base import Tool
 from .qdrant_shared import get_qdrant_client
+from ..trace import trace_span
 
 load_dotenv()
 
@@ -130,6 +131,7 @@ class RAGSearchTool(Tool):
             self.bm25_corpus = []
             self.bm25_items = []
 
+    @trace_span("rag_retrieve")
     def execute(self, query: str) -> str:
         api_key = os.getenv("OPENAI_API_KEY", "")
         if not api_key:

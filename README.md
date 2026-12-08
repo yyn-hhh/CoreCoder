@@ -13,6 +13,7 @@
 - **无状态会话**：本地模式仅用内存 + 磁盘 session；配置 `REDIS_HOST` 后自动切换 Redis，支持高并发任务隔离。
 - **MCP 扩展**：运行时通过 `/mcp` 接入外部 MCP Server。
 - **自动化评测**：Pass@3 稳定性采样，自动生成 Markdown 评测报告；内置 RAG Hit@4 / MRR 检索质量评估。
+- **全链路 Trace**：基于 contextvars 记录嵌套 Span，自动写入本地 `trace_log.jsonl`，终端输出总耗时、大模型调用次数和工具调用次数。
 
 ## 2. 环境要求
 
@@ -256,6 +257,7 @@ python run_eval.py
 
 - 每个用例连续采样 3 次（`PASS_K = 3`），每次采样前自动 `agent.reset()`，保证样本相互独立。
 - 每次 attempt 生成唯一 `uuid4` 会话 ID，并注入 Redis `SessionManager`；RAG 评测默认模拟前端租户（`EVAL_DEPARTMENT_ID="frontend"`），只允许命中 `frontend` 或 `ALL` 规范。
+- 每次 attempt 同时生成独立 Trace ID，Agent / LLM / RAG / 记忆等 Span 自动落盘到 `trace_log.jsonl`。
 - 记录每次调用的工具轨迹、工具参数、总调用步骤数、连续重复调用（冗余）、工具熔断标记以及 RAG 实际召回的规范文本。
 - 每轮 attempt 按 `expected_rag_ids` 计算 Hit@4 与 MRR；三轮平均后写入 `rag_hit_rate` / `rag_mrr` / `rag_score`。
 - 每轮产出报告后调用独立裁判模型评估质量，裁判 Key/URL 使用 `JUDGE_API_KEY` / `JUDGE_BASE_URL`，需在 `.env` 中配置；Git Diff 等无直接代码文件的用例跳过裁判，默认给 7 分。
@@ -289,6 +291,7 @@ CoreCoder/
 │   ├── cli.py                   # 命令行与 REPL
 │   ├── config.py                # .env 配置加载
 │   ├── session_manager.py        # Redis / 本地会话管理
+│   ├── trace.py                  # 全链路 Trace 与可观测性
 │   ├── llm.py                   # LLM 客户端
 │   ├── context.py               # 上下文压缩
 │   ├── prompt.py                # 系统提示词

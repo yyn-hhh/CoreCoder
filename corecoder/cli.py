@@ -17,6 +17,7 @@ from .llm import LLM, LiteLLM
 from .config import Config
 from .session import save_session, load_session, list_sessions
 from .session_manager import SessionManager
+from .trace import set_trace_id
 from . import __version__
 from .tools.mcp_tool import MCPTool
 
@@ -123,6 +124,7 @@ def _run_once(agent: Agent, prompt: str):
     def on_tool(name, kwargs):
         console.print(f"\n[dim]> {name}({_brief(kwargs)})[/dim]")
 
+    set_trace_id(uuid.uuid4().hex)
     try:
         agent.chat(prompt, on_token=on_token, on_tool=on_tool)
     except KeyboardInterrupt:
@@ -298,6 +300,7 @@ def _repl(agent: Agent, config: Config):
         def on_tool(name, kwargs):
             console.print(f"\n[dim]> {name}({_brief(kwargs)})[/dim]")
 
+        set_trace_id(uuid.uuid4().hex)
         try:
             response = agent.chat(user_input, on_token=on_token, on_tool=on_tool)
             if streamed:

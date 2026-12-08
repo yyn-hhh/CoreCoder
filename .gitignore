@@ -15,6 +15,7 @@ venv/
 .DS_Store
 .pytest_cache/
 .tmp/
+trace_log.jsonl
 README_CN.md
 
 # 本地长期记忆数据不入库，避免把个人记忆上传到 GitHub

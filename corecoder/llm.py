@@ -12,6 +12,7 @@ single unified interface. Set CORECODER_PROVIDER=litellm.
 import json
 import time
 from dataclasses import dataclass, field
+from .trace import trace_span
 
 from openai import OpenAI, APIError, BadRequestError, RateLimitError, APITimeoutError, APIConnectionError
 
@@ -120,6 +121,7 @@ class LLM:
             + self.total_completion_tokens * output_rate / 1_000_000
         )
 
+    @trace_span("llm_inference")
     def chat(
         self,
         messages: list[dict],
@@ -251,6 +253,7 @@ class LiteLLM(LLM):
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
 
+    @trace_span("llm_inference")
     def chat(
         self,
         messages: list[dict],

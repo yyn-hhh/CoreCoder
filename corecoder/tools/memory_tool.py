@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 from qdrant_client.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, VectorParams
 from .qdrant_shared import close_qdrant_client, get_qdrant_client
+from ..trace import trace_span
 
 load_dotenv()
 
@@ -114,6 +115,7 @@ class MemoryManager:
                 **kwargs
             )
 
+    @trace_span("memory_operation")
     def save_memory(self, text: str) -> bool:
         """保存一条长期记忆，返回是否保存成功。"""
         if not self._available or not text.strip():
@@ -143,6 +145,7 @@ class MemoryManager:
             print(f"[MemoryManager] 保存记忆失败: {e}")
             return False
 
+    @trace_span("memory_operation")
     def recall_memory(self, query: str, limit: int = 2) -> str:
         """根据 query 召回相关记忆，未命中或出错时返回空字符串。"""
         if not self._available or not query.strip():

@@ -19,6 +19,7 @@ from .tools.agent import AgentTool
 from .tools.memory_tool import MemoryManager
 from .tools.rag_tool import RAGSearchTool
 from .prompt import system_prompt
+from .trace import trace_span
 from .context import ContextManager
 from rich.console import Console
 
@@ -121,6 +122,7 @@ class Agent:
         if self.session_id and self.session_manager is not None:
             self.session_manager.save_messages(self.session_id, self.messages)
 
+    @trace_span("agent_chat")
     def chat(
         self,
         user_input: str,
@@ -257,6 +259,7 @@ class Agent:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    @trace_span("tool_execute")
     def _exec_tool(self, tc) -> str:
         """Execute a single tool call, returning the result string."""
         tool = self._tool_by_name.get(tc.name)

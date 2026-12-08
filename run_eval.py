@@ -8,6 +8,7 @@ from corecoder.agent import Agent
 from corecoder.llm import LLM
 from corecoder.config import Config
 from corecoder.session_manager import SessionManager
+from corecoder.trace import set_trace_id
 
 # 端到端稳定性采样次数
 PASS_K = 3
@@ -217,6 +218,7 @@ def run_evaluation():
             initial_prompt_tokens = agent.llm.total_prompt_tokens
             initial_completion_tokens = agent.llm.total_completion_tokens
 
+            set_trace_id(uuid.uuid4().hex)
             try:
                 response = agent.chat(
                     case["input"],
