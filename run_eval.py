@@ -219,6 +219,11 @@ def run_evaluation():
             initial_completion_tokens = agent.llm.total_completion_tokens
 
             set_trace_id(uuid.uuid4().hex)
+            # 多轮上下文模拟：用例带 history 时，先把历史消息注入当前会话，再跑本轮输入
+            history = case.get("history") or []
+            if history:
+                agent.messages = [dict(m) for m in history]
+                agent._save_messages()
             try:
                 response = agent.chat(
                     case["input"],

@@ -110,7 +110,8 @@ class Agent:
     def _load_messages(self) -> list:
         """本地模式仅用内存；云端模式按 session_id 从 Redis 加载历史上下文。"""
         if not getattr(self.session_manager, "is_redis_mode", False):
-            return []
+            # 本地模式：保留已注入/已产生的内存上下文，便于多轮对话与 history 预置
+            return list(getattr(self, "_messages", []))
         if self.session_id and self.session_manager is not None:
             return self.session_manager.load_messages(self.session_id)
         return []
