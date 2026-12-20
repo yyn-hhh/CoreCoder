@@ -90,6 +90,8 @@ def main():
         session_id=session_id,
         session_manager=session_manager,
         user_id=user_id,
+        project_id=config.project_id,
+        disable_memory_write=config.disable_memory_write,
     )
 
     # resume saved session
@@ -134,12 +136,20 @@ def _run_once(agent: Agent, prompt: str):
         console.print(f"\n[red]Error: {e}[/red]")
         sys.exit(1)
     finally:
-        agent.close()
+        # 一次性任务结束也属于会话结束，归并完成后释放资源
+        try:
+            agent.consolidate_memory()
+        finally:
+            try:
+                agent.memory.cleanup_stale_episodic()
+            finally:
+                agent.close()
     print()
 
 
 def _repl(agent: Agent, config: Config):
     """Interactive read-eval-print loop."""
+    pending_forget_matches: list[dict] = []
     console.print(Panel(
         f"[bold]CoreCoder[/bold] v{__version__}\n"
         f"Model: [cyan]{config.model}[/cyan]"
@@ -186,6 +196,55 @@ def _repl(agent: Agent, config: Config):
                     sid = save_session(agent.messages, config.model)
                     console.print(f"[green]会话已自动保存: {sid}[/green]")
             break
+        if user_input == "/memory":
+            summary = agent.memory.get_memory_summary(
+                agent.user_id,
+                agent.project_id,
+            )
+            console.print(summary, markup=False)
+            continue
+        if user_input.startswith("/forget"):
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                console.print("[yellow]用法: /forget <ID> 或 /forget all[/yellow]")
+                continue
+
+            target = parts[1].strip()
+            if target.lower() == "all":
+                if not pending_forget_matches:
+                    console.print("[yellow]当前没有待确认删除的记忆。[/yellow]")
+                    continue
+
+                deleted_count = 0
+                for memory in list(pending_forget_matches):
+                    deleted, message = agent.memory.forget_memory_by_id(
+                        memory["id"],
+                        user_id=agent.user_id,
+                        project_id=agent.project_id,
+                    )
+                    if deleted:
+                        deleted_count += 1
+                    else:
+                        console.print(
+                            f"[yellow]{memory['id']}: {message}[/yellow]"
+                        )
+                pending_forget_matches.clear()
+                console.print(f"[green]已删除 {deleted_count} 条记忆。[/green]")
+                continue
+
+            deleted, message = agent.memory.forget_memory_by_id(
+                target,
+                user_id=agent.user_id,
+                project_id=agent.project_id,
+            )
+            style = "green" if deleted else "yellow"
+            console.print(f"[{style}]{message}[/{style}]")
+            pending_forget_matches = [
+                memory
+                for memory in pending_forget_matches
+                if memory.get("id") != target
+            ]
+            continue
         if user_input == "/help":
             _show_help()
             continue
@@ -289,6 +348,33 @@ def _repl(agent: Agent, config: Config):
             console.print(f"[yellow]Unknown command: {user_input.split()[0]} (try /help)[/yellow]")
             continue
 
+        # 自然语言删除只做匹配预览，必须通过 /forget 二次确认
+        if "忘记" in user_input and (
+            "偏好" in user_input or "记忆" in user_input
+        ):
+            matches = agent.memory.delete_memory_by_query(
+                user_input,
+                user_id=agent.user_id,
+                project_id=agent.project_id,
+            )
+            if matches:
+                pending_forget_matches = matches
+                console.print("找到以下匹配的记忆：")
+                console.print(
+                    agent.memory.format_memory_records(matches),
+                    markup=False,
+                )
+                console.print(
+                    "请使用 [bold]/forget <ID>[/bold] 确认删除，"
+                    "或输入 [bold]/forget all[/bold] 全部删除。"
+                )
+            else:
+                reason = getattr(agent.memory, "last_delete_message", "")
+                console.print(
+                    f"[yellow]{reason or '未找到需要删除的偏好记忆。'}[/yellow]"
+                )
+            continue
+
 
         # call the agent
         streamed: list[str] = []
@@ -313,10 +399,17 @@ def _repl(agent: Agent, config: Config):
         except Exception as e:
             console.print(f"\n[red]Error: {e}[/red]")
 
-    for tool in agent.tools:   #找到所有 MCPTool 实例并关闭它们
-        if isinstance(tool, MCPTool): 
-            tool.close()
-    agent.close()
+    # quit、exit、EOF 或 Ctrl+C 都会走到这里，统一执行会话结束归并
+    try:
+        agent.consolidate_memory()
+    finally:
+        try:
+            agent.memory.cleanup_stale_episodic()
+        finally:
+            for tool in agent.tools:   #找到所有 MCPTool 实例并关闭它们
+                if isinstance(tool, MCPTool):
+                    tool.close()
+            agent.close()
 
 
 def _show_help():
@@ -331,6 +424,9 @@ def _show_help():
         "  /diff          Show files modified this session\n"
         "  /save          Save session to disk\n"
         "  /sessions      List saved sessions\n"
+        "  /memory        List long-term memories with IDs\n"
+        "  /forget <ID>   Delete one memory by ID\n"
+        "  /forget all    Delete all pending matched memories\n"
         "  quit           Exit CoreCoder\n"
         "\n"
         "[bold]Input:[/bold]\n"

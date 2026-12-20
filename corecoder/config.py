@@ -1,6 +1,7 @@
 """Configuration - env vars and defaults."""
 
 import os
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,6 +36,32 @@ class Config:
     max_context_tokens: int = 128_000
     provider: str = "openai"
     disable_memory_write: bool = False
+    project_id: str = "global"
+
+    @classmethod
+    def get_project_id(cls) -> str:
+        """获取当前项目 ID：GitHub 仓库优先，其次 Git 根目录名，最后 global。"""
+        github_repository = os.getenv("GITHUB_REPOSITORY", "").strip()
+        if github_repository:
+            return github_repository
+
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                cwd=Path.cwd(),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=True,
+            )
+            repository_root = result.stdout.strip()
+            if repository_root:
+                return Path(repository_root).name or "global"
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return "global"
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -57,4 +84,5 @@ class Config:
             provider=os.getenv("CORECODER_PROVIDER", "openai"),
             disable_memory_write=os.getenv("DISABLE_MEMORY_WRITE", "false").lower()
             in ("1", "true", "yes"),
+            project_id=cls.get_project_id(),
         )

@@ -21,6 +21,7 @@ from .tools.rag_tool import RAGSearchTool
 from .prompt import system_prompt
 from .trace import trace_span
 from .context import ContextManager
+from .config import Config
 from rich.console import Console
 
 console = Console()
@@ -37,6 +38,7 @@ class Agent:
         session_id: str | None = None,
         session_manager=None,
         user_id: str = "default_user",
+        project_id: str | None = None,
     ):
         self.llm = llm
         self.session_id = session_id
@@ -46,6 +48,10 @@ class Agent:
         self.disable_memory_write = disable_memory_write
         self.department_id = department_id if department_id else "ALL"
         self.user_id = user_id if user_id else "default_user"
+        self.project_id = (project_id or Config.get_project_id() or "global").strip()
+        self._memory_threads: list[threading.Thread] = []
+        self._memory_threads_lock = threading.Lock()
+        self.pending_forget_matches: list[dict] = []
         # RAG 工具按租户实例化，避免共享 ALL_TOOLS 中的全局实例导致部门串数据
         resolved_tools = list(tools if tools is not None else ALL_TOOLS)
         self.tools = []
@@ -68,7 +74,10 @@ class Agent:
             api_key=llm_api_key,
             base_url=llm_base_url,
             user_id=self.user_id,
+            project_id=self.project_id,
         )
+        # 会话初始只加载一次程序记忆，作为稳定的用户偏好上下文
+        self.user_preferences_context = self.memory.recall_procedural(self.user_id)
 
         # wire up sub-agent capability
         for t in self.tools:
@@ -91,8 +100,14 @@ class Agent:
 
     def _full_messages(self, memory: str = "") -> list[dict]:
         system = self._system_override if self._system_override else self._system
+        if self.user_preferences_context:
+            system = (
+                f"{system}\n\n"
+                "# 用户长期偏好（固定）:\n"
+                f"{self.user_preferences_context}"
+            )
         if memory:
-            system = f"{system}\n\n# 历史记忆（重要参考）:\n{memory}"
+            system = f"{system}\n\n# 本轮相关长期记忆（重要参考）:\n{memory}"
         return [{"role": "system", "content": system}] + self.messages
 
     def _tool_schemas(self) -> list[dict]:
@@ -138,11 +153,21 @@ class Agent:
             return "长期记忆已全部清空。" if cleared else "长期记忆未启用或清空失败，请检查日志。"
 
         # 更宽泛的删除意图判断：包含“忘记”且涉及“偏好/记忆”时，
-        # 直接把整句话交给 LLM 意图提取，避免正则死板漏判
+        # 先检索匹配项并等待用户用 /forget 明确确认，绝不在这里直接删除
         if "忘记" in user_input and ("偏好" in user_input or "记忆" in user_input):
-            deleted = self.memory.delete_memory_by_query(user_input)
-            if deleted:
-                return "已根据您的指令删除相关记忆。"
+            matches = self.memory.delete_memory_by_query(
+                user_input,
+                user_id=self.user_id,
+                project_id=self.project_id,
+            )
+            if matches:
+                self.pending_forget_matches = matches
+                summary = self.memory.format_memory_records(matches)
+                return (
+                    f"找到以下匹配的记忆：\n{summary}\n\n"
+                    "请使用 `/forget <ID>` 确认删除，"
+                    "或输入 `/forget all` 全部删除。"
+                )
             reason = getattr(self.memory, "last_delete_message", "")
             return reason or "未找到需要删除的偏好记忆。"
 
@@ -154,7 +179,11 @@ class Agent:
         self._save_messages()
 
         # 调用 LLM 前召回相关长期记忆，拼接到 System Prompt 末尾
-        recalled_memory = self.memory.recall_memory(user_input)
+        recalled_memory = self.memory.recall_memory(
+            user_id=self.user_id,
+            query=user_input,
+            project_id=self.project_id,
+        )
 
         for _ in range(self.max_rounds):
             resp = self.llm.chat(
@@ -222,43 +251,48 @@ class Agent:
             return
         self._extract_and_save_memory(user_input, response_content)
 
-    def _extract_memory_intent(self, user_input: str, response_content: str) -> str:
-        """用 LLM 判断本轮对话是否包含可长期保存的偏好、技术栈或工作习惯。"""
-        system_prompt = (
-            "你是一个长期记忆提取器。请分析以下用户输入和 AI 回复，"
-            "提取用户的长期偏好、技术栈或工作习惯。如果只是临时问题或闲聊，"
-            "请只返回 NONE。如果提取到，请用一句精炼的话总结，不要输出其他解释。"
-        )
-        user_content = (
-            "请分析以下用户输入和 AI 回复，提取用户的长期偏好、技术栈或工作习惯。"
-            "如果只是临时问题或闲聊，请返回 'NONE'。如果提取到，请用一句精炼的话总结。\n\n"
-            f"用户输入：\n{user_input}\n\n"
-            f"AI 回复：\n{response_content or ''}"
-        )
-        resp = self.llm.chat(
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ]
-        )
-        return (resp.content or "").strip()
-
     def _extract_and_save_memory(self, user_input: str, response_content: str):
-        """后台异步提取隐式记忆，不阻塞主流程；复用 save_memory 的语义去重。"""
+        """后台异步批量提取隐式记忆，不阻塞主流程；由 MemoryManager 逐条分类路由。"""
         def _worker():
             try:
                 if getattr(self, "disable_memory_write", False):
                     return
-                if not getattr(self.memory, "_available", False):
+                if not getattr(self.memory, "api_key", ""):
                     return
-                memory_text = self._extract_memory_intent(user_input, response_content)
-                memory_text = (memory_text or "").strip().strip("'\"")
-                if memory_text and memory_text.upper() != "NONE":
-                    self.memory.save_memory(memory_text)
+                self.memory.extract_and_save_memory(user_input, response_content)
             except Exception as e:
                 print(f"[Agent] 提取/保存长期记忆失败: {e}")
 
-        threading.Thread(target=_worker, daemon=True).start()
+        thread = threading.Thread(target=_worker, daemon=True)
+        with self._memory_threads_lock:
+            self._memory_threads.append(thread)
+        thread.start()
+
+    def _wait_for_memory_tasks(self, timeout: float = 30.0) -> bool:
+        """等待后台记忆写入结束；全部完成返回 True，超时返回 False。"""
+        with self._memory_threads_lock:
+            threads = list(self._memory_threads)
+
+        completed = True
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=timeout)
+                if thread.is_alive():
+                    print("[Agent] 后台记忆写入尚未完成，已超时跳过等待")
+                    completed = False
+                    break
+
+        with self._memory_threads_lock:
+            self._memory_threads = [t for t in self._memory_threads if t.is_alive()]
+        return completed
+
+    def consolidate_memory(self) -> bool:
+        """会话结束时等待记忆落盘，再按记忆类型分别执行 LLM 归并。"""
+        if getattr(self, "disable_memory_write", False):
+            return False
+        if not self._wait_for_memory_tasks():
+            return False
+        return self.memory.consolidate_memory(self.user_id)
 
     @trace_span("tool_execute")
     def _exec_tool(self, tc) -> str:
@@ -325,6 +359,7 @@ class Agent:
 
     def close(self):
         """关闭 Agent 持有的资源。"""
+        self._wait_for_memory_tasks(timeout=10.0)
         try:
             self.memory.close()
         except Exception as e:

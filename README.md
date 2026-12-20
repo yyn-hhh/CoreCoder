@@ -9,7 +9,7 @@
 - **代码审查模式**：`/review` 一键切换到专职代码审查提示词。
 - **RAG 规范检索**：按团队规范构建向量库，审查时自动检索 `coding_rules.txt`。
 - **多租户 RAG 隔离**：规范按 `department_id` 打标，向量与 BM25 检索只返回当前部门或 `ALL` 公共规范。
-- **长期记忆**：跨会话记住用户偏好与关键信息，自动召回、语义去重，支持按指令遗忘。
+- **分层长期记忆**：按语义记忆、程序记忆和情节记忆分类，分别存入 MySQL 与 Qdrant；支持用户/项目隔离、冲突覆盖、按时机召回、自动清理和精准遗忘。
 - **无状态会话**：本地模式仅用内存 + 磁盘 session；配置 `REDIS_HOST` 后自动切换 Redis，支持高并发任务隔离。
 - **MCP 扩展**：运行时通过 `/mcp` 接入外部 MCP Server。
 - **自动化评测**：Pass@3 稳定性采样，自动生成 Markdown 评测报告；内置 RAG Hit@4 / MRR 检索质量评估。
@@ -19,6 +19,9 @@
 
 - Python 3.10 或更高版本
 - Git
+- （推荐）MySQL 5.7 / 8.0：启用 semantic / procedural 结构化长期记忆时必须可连接；数据库需预先创建
+- Qdrant：通过项目依赖使用本地持久化目录，保存 episodic 情节记忆
+- （可选）Redis：配置 `REDIS_HOST` 后启用云端会话上下文
 - （可选）Node.js / npx：仅在使用 MCP 外部 Server 时需要
 
 ## 3. 安装
@@ -57,6 +60,13 @@ cp .env.example .env
 OPENAI_API_KEY=你的APIKey
 # OPENAI_BASE_URL=https://api.deepseek.com
 # CORECODER_MODEL=deepseek-chat
+
+# 结构化长期记忆（semantic / procedural）
+MYSQL_HOST=127.0.0.1
+MYSQL_PORT=3306
+MYSQL_USER=root
+MYSQL_PASSWORD=你的MySQL密码
+MYSQL_DB=corecoder
 ```
 
 常用配置项：
@@ -73,6 +83,15 @@ OPENAI_API_KEY=你的APIKey
 | `CORECODER_MAX_CONTEXT` | 否 | 上下文上限，默认 `128000` |
 | `CORECODER_PROVIDER` | 否 | `openai` 或 `litellm` |
 | `DISABLE_MEMORY_WRITE` | 否 | 评测或调试时禁用长期记忆写入，默认 `false`；`run_eval.py` 启动时自动开启 |
+| `CORECODER_MEMORY_MODEL` | 否 | 记忆提取、冲突判定与归并使用的模型；未配置时回退到 `CORECODER_MODEL` |
+| `MYSQL_HOST` | 否* | MySQL 地址，默认 `127.0.0.1`；连接失败时 Agent 仍可启动，但 semantic / procedural 记忆不可用 |
+| `MYSQL_PORT` | 否 | MySQL 端口，默认 `3306` |
+| `MYSQL_USER` | 否* | MySQL 用户名，默认 `root` |
+| `MYSQL_PASSWORD` | 否* | MySQL 密码，默认空字符串 |
+| `MYSQL_DB` | 否* | MySQL 数据库名，默认 `corecoder`；数据库需预先创建，表 `user_preferences` 会自动创建和补列 |
+| `MYSQL_CHARSET` | 否 | MySQL 字符集，默认 `utf8mb4` |
+| `EPISODIC_MEMORY_TTL_DAYS` | 否 | 情节记忆保留天数，默认 `30`；非正数或非法值会回退到默认值 |
+| `GITHUB_REPOSITORY` | 否 | 项目隔离 ID 的优先来源；未配置时使用 Git 根目录名，失败时回退到 `global` |
 | `REDIS_HOST` | 否 | Redis 地址；不配置则进入本地模式（内存 + 磁盘 session） |
 | `REDIS_PORT` | 否 | Redis 端口，默认 `6379` |
 | `REDIS_DB` | 否 | Redis 库号，项目建议使用非 0 库，默认 `0` |
@@ -132,6 +151,9 @@ corecoder -v
 | `/diff` | 查看本次会话修改过的文件 |
 | `/save` | 保存会话 |
 | `/sessions` | 列出已保存的会话 |
+| `/memory` | 查看当前用户和项目可见的长期记忆及其 ID |
+| `/forget <ID>` | 按 ID 精准删除一条长期记忆 |
+| `/forget all` | 删除最近一次自然语言遗忘检索产生的全部待确认记录 |
 | `/review` | 切换到代码审查模式 |
 | `/default` | 切换回默认模式 |
 | `/mcp <server_command>` | 动态加载 MCP Server 工具 |
@@ -219,24 +241,57 @@ python -m corecoder.build_rag
 
 ## 10. 长期记忆（Long-term Memory）
 
-Agent 会在本地维护一份跨会话的长期记忆，用于记住用户偏好和关键信息：
+长期记忆按用途分为三类，并采用 MySQL + Qdrant 双存储：
 
-- **自动提取与保存**：基于大模型异步提取用户的长期偏好、技术栈或工作习惯；模型判断为临时问题/闲聊时返回 `NONE`，不保存。
-- **LLM 意图提取**：长期记忆保存已升级为基于大模型的异步意图提取，不再使用关键字或疑问句规则拦截，由模型自行判断是长期偏好还是临时问题/闲聊。
-- **自动召回**：每次调用 LLM 前，会用 BGE-M3 向量化当前输入，从 `long_term_memory` 集合检索相关记忆；相似度大于 `0.6` 的记忆会被拼接到 System Prompt 末尾，作为历史记忆参考。
-- **语义去重**：保存前先检索最相似的一条历史记忆，相似度大于 `0.9` 时跳过保存，避免重复写入。
-- **评测隔离**：`run_eval.py` 启动时会把 `Config.disable_memory_write` 设为 True，评测期间不写入任何长期记忆，避免测试数据污染。
-- **本地/云端双轨**：未配置 `REDIS_HOST` 时为本地模式，会话上下文只在内存，退出时 CLI 自动调用 `save_session` 落盘；配置 `REDIS_HOST` 后为云端模式，每次新增消息和上下文压缩都会写入 Redis（默认 TTL 24 小时），支持高并发任务隔离。
-- **按指令遗忘**：
-  - 输入 `清空记忆` 或 `忘记一切`：清空全部长期记忆。
-  - 输入 `忘记我关于XXX的偏好`：先由 LLM 提炼精准删除特征，再按向量相似度（`> 0.85`）检索删除；意图过于宽泛或匹配项超过 5 条时拒绝删除。
-  - 为避免误删：`代码`、`项目`、`框架`、`语言`、`开发` 等泛化关键词会被拦截，要求指定更具体的技术栈；单次匹配超过 5 条也会熔断，要求提供更精确的删除关键词。
+| 记忆类型 | 保存内容 | 存储 | 项目范围 | 召回时机 |
+|----------|----------|------|----------|----------|
+| `semantic` | 长期事实、技术约束、项目规范 | MySQL `user_preferences` | 当前项目 | 每轮任务执行前 |
+| `procedural` | 用户习惯、输出偏好、工作方式 | MySQL `user_preferences` | 固定为 `global`，跨项目复用 | Agent 初始化时固定注入 |
+| `episodic` | 历史审查事件、踩坑与经验教训 | Qdrant `long_term_memory` | 当前项目 | 每轮按任务语义检索 |
+
+### 10.1 写入与生命周期
+
+- **异步提取**：每轮对话结束后，后台线程调用 LLM 提取记忆，不阻塞主回复。
+- **批量严格分类**：LLM 必须返回记忆 JSON 数组，数组项包含 `memory_type`、`content`、`confidence`；一段话中的多条、多类型记忆会逐条独立写入。置信度低于 `0.8`、JSON 解析失败或没有长期价值的内容会被丢弃，单条失败不会中断同批次其他记忆。
+- **临时信息过滤**：包含“这次”、“当前”、“本次”、“暂时”等限定词，或只适用于当前任务/文件的内容不会写入长期记忆。
+- **批量冲突管理**：semantic / procedural 写入前，按“记忆类型 + 项目范围”分组，将同组全部新记忆与当前 active 旧记录一起交给 LLM 批量判定。`DUPLICATE` 跳过；`CONFLICT` 先将合法旧 ID 对应记录置为 `inactive`，再写入新记录；`UNRELATED` 直接写入。LLM 失败、JSON 解析失败、结果缺失或冲突 ID 非法时，统一按 `UNRELATED` 处理，避免误删。
+- **情节去重**：episodic 写入前检索当前用户、当前项目最相似的一条情节记忆，原始相似度大于 `0.9` 时跳过写入。
+- **会话结束归并**：退出前先等待后台记忆任务完成，再将当前项目可见的 semantic 与 global procedural 记忆按类型分组，分别交给 LLM 合并。semantic 归并仅处理事实约束，procedural 归并仅处理用户偏好，类型不会互相转换；两组都成功后，才统一失效旧记录并批量写入新记忆。任意一组失败都会保留全部原记录。
+- **MySQL 容错**：MySQL 连接失败时会打印警告并禁用结构化记忆，但不会阻止 Agent 启动。表 `user_preferences` 会自动创建；旧表缺少 `memory_type` 或 `project_id` 时会自动补列。
+
+### 10.2 分级召回
+
+- **会话初始**：Agent 初始化时读取当前用户全部 active procedural 记忆，作为固定用户偏好加入 System Prompt。
+- **任务执行**：每轮 `chat` 会召回当前项目或 `global` 的 active semantic 记忆，并检索当前项目最多 2 条 episodic 记忆。
+- **情节阈值与时间权重**：episodic 原始相似度必须严格大于 `0.65`；通过阈值后，排序可加入最多 `0.03` 的时间新鲜度微调，时间权重不会替代相似度门槛。
+
+### 10.3 用户与项目隔离
+
+- 所有 MySQL 记录按 `user_id` 隔离；Qdrant 召回、删除和清理也都会强制校验 `user_id`。
+- `project_id` 优先读取 `GITHUB_REPOSITORY`，其次使用 `git rev-parse --show-toplevel` 得到的目录名，都不可用时回退到 `global`。
+- semantic 和 episodic 绑定当前项目；procedural 强制保存为 `global`，保证用户习惯可跨项目复用。
+
+### 10.4 查看、删除与遗忘
+
+- `/memory`：列出当前用户和当前项目可见的 semantic、procedural、episodic 记忆及 ID。
+- `/forget <ID>`：按 ID 精准删除。MySQL 记录执行软删除（`status='inactive'`），Qdrant 情节记忆执行物理删除；删除前会校验用户和项目归属。
+- 自然语言输入“忘记关于……的偏好/记忆”：先由 LLM 提炼精准删除特征，再匹配 MySQL 结构化记忆和 Qdrant 情节记忆。系统只展示候选列表，不会立即删除。
+- `/forget all`：只删除最近一次自然语言遗忘检索得到的待确认候选，不会清空整个记忆库。
+- 删除意图过于宽泛（如“删掉所有”、“代码”）时会被拒绝，要求提供更具体的特征。
+- `清空记忆` / `忘记一切`：当前实现会清理当前用户的 Qdrant 情节记忆；MySQL 中的 semantic / procedural 记录请通过 `/memory` 和 `/forget <ID>` 管理。
+
+### 10.5 自动遗忘
+
+- 每条 episodic 在 Qdrant payload 中保存 `timestamp`，用于时间新鲜度重排与过期清理。
+- 默认保留 30 天，可通过 `EPISODIC_MEMORY_TTL_DAYS` 调整。
+- CLI 在会话结束归并完成后调用 `cleanup_stale_episodic()`，只清理当前用户、当前项目中超过保留期的 episodic 点；缺少时间戳的旧点会跳过并记录提示。
 
 数据说明：
 
-- 记忆数据库与 RAG 共用目录 `corecoder/qdrant_data/`，集合名称为 `long_term_memory`，向量维度 `1024`，使用 Cosine 距离。
-- 长期记忆数据位于 `corecoder/qdrant_data/collection/long_term_memory/`，已被 `.gitignore` 排除，不会上传到 GitHub。
+- episodic 与 RAG 共用 `corecoder/qdrant_data/`，集合名称为 `long_term_memory`，向量维度 `1024`，使用 Cosine 距离。
+- Qdrant payload 包含 `text`、`user_id`、`memory_type`、`confidence`、`project_id`、`timestamp`。
 - Embedding 使用 `BAAI/bge-m3`，API Key 复用 `.env` 中的 `OPENAI_API_KEY`。
+- MySQL 表 `user_preferences` 包含 `id`、`user_id`、`category`、`content`、`memory_type`、`project_id`、`status`、`updated_at`。
 
 ## 11. 自动化评测
 
@@ -246,6 +301,9 @@ Agent 会在本地维护一份跨会话的长期记忆，用于记住用户偏�
 - `forbidden_tools`：禁止调用的工具，越权调用会判定失败。
 - `expected_tool_args`：期望的具体工具参数，参数不匹配会判定失败。
 - `expected_rag_ids`：期望命中的 RAG 规范 ID（如 `["16"]`），用来计算 Hit@4 / MRR；非 RAG 用例可不配置。
+- `expected_vulnerabilities`：期望在 Agent 报告中出现的漏洞关键字，用于硬指标召回率评分。
+- `history`：可选的多轮历史消息，在调用 `agent.chat()` 前注入当前会话。
+- `pre_seeded_memory`：可选的结构化预置记忆，仅支持 `semantic` / `procedural`。评测会在当前 attempt 写入 `eval_frontend` 用户，并刷新 Agent 的程序记忆上下文；attempt 结束后按记录 ID 清理，避免跨轮污染。
 
 运行评测：
 
@@ -258,6 +316,8 @@ python run_eval.py
 - 每个用例连续采样 3 次（`PASS_K = 3`），每次采样前自动 `agent.reset()`，保证样本相互独立。
 - 每次 attempt 生成唯一 `uuid4` 会话 ID，并注入 Redis `SessionManager`；RAG 评测默认模拟前端租户（`EVAL_DEPARTMENT_ID="frontend"`），只允许命中 `frontend` 或 `ALL` 规范。
 - 每次 attempt 同时生成独立 Trace ID，Agent / LLM / RAG / 记忆等 Span 自动落盘到 `trace_log.jsonl`。
+- 评测启动时禁用 Agent 的长期记忆自动写入，并清理评测用户当前的 Qdrant 情节记忆；`pre_seeded_memory` 通过评测辅助逻辑直接写入 MySQL。
+- 用例 13“长期记忆动态生效测试”使用 `test_cases/test_memory.py`：写入“遇到 `print` 时应建议替换为 `xingyu_logger`”的程序记忆，再用期望漏洞关键字验证该偏好是否实际影响了报告。
 - 记录每次调用的工具轨迹、工具参数、总调用步骤数、连续重复调用（冗余）、工具熔断标记以及 RAG 实际召回的规范文本。
 - 每轮 attempt 按 `expected_rag_ids` 计算 Hit@4 与 MRR；三轮平均后写入 `rag_hit_rate` / `rag_mrr` / `rag_score`。
 - 每轮产出报告后调用独立裁判模型评估质量，裁判 Key/URL 使用 `JUDGE_API_KEY` / `JUDGE_BASE_URL`，需在 `.env` 中配置；Git Diff 等无直接代码文件的用例跳过裁判，默认给 7 分。
@@ -282,6 +342,7 @@ python generate_report.py
 
 - `eval_results.json`：原始评测结果，包含 `e2e_status`、`pass_count`、`pass_k`、`tool_score`、`performance_score`、`stability_score`、`rag_score`、`rag_hit_rate`、`rag_mrr`、`quality_score`、`judge_avg_raw`、`judge_reasons`、`has_hallucination`、`attempts` 等字段。
 - `review_report.md`：格式化后的 Markdown 评测报告，展示综合得分、维度得分（含 RAG）、报告质量得分、裁判点评、稳定性、RAG Hit@4 / MRR、工具校验与 RAG 召回结果。
+
 ## 12. 项目结构
 
 ```text
@@ -302,14 +363,17 @@ CoreCoder/
 │       ├── ast_analyzer.py      # AST 分析
 │       ├── git_diff.py          # Git Diff 概览
 │       ├── git_diff_file.py     # 单文件 Diff
-│       ├── memory_tool.py       # 跨会话长期记忆
+│       ├── memory_db.py         # MySQL 结构化长期记忆存储
+│       ├── memory_tool.py       # 三类长期记忆提取、路由、召回与删除
 │       ├── mcp_tool.py          # MCP 客户端
 │       ├── rag_tool.py          # RAG 检索工具
 │       └── ...
 ├── run_eval.py                  # 自动化评测
 ├── generate_report.py           # 评测报告生成
 ├── test_cases.json              # 评测用例
-├── test_cases/                  # 示例代码文件
+├── test_cases/                  # 示例代码文件（含 test_memory.py）
+├── test_memory_db.py            # MySQL 存储层连接与方法验证
+├── test_memory_eval.py          # 长期记忆离线专项评测
 ├── tests/                       # 单元测试
 ├── .env.example                 # 环境变量模板
 └── pyproject.toml
@@ -333,6 +397,18 @@ python -m compileall -q corecoder tests
 ruff check corecoder tests
 ```
 
+验证 MySQL 长期记忆存储层（需要 MySQL 已启动，测试数据会自动清理）：
+
+```bash
+python test_memory_db.py
+```
+
+运行长期记忆专项评测（使用真实 MySQL + 本地 Qdrant，不调用外部模型 API；测试用户数据会自动清理）：
+
+```bash
+python test_memory_eval.py
+```
+
 ## 14. 常见问题
 
 **启动提示 `No API key found.`**
@@ -353,11 +429,11 @@ python -m corecoder.build_rag
 
 **长期记忆不生效或内容混乱**
 
-记忆中保存的是本地 `long_term_memory` 集合。可以在对话中输入 `清空记忆` 一键重置，或输入 `忘记我关于XXX的偏好` 删除指定主题的记忆。
+先检查 MySQL 配置和 `user_preferences` 表是否可用，再使用 `/memory` 查看当前用户和项目可见的记录。semantic / procedural 需要可用 MySQL；episodic 需要配置 `OPENAI_API_KEY` 且 Qdrant 可初始化。输入 `清空记忆` 只会清理当前用户的 Qdrant 情节记忆，结构化记忆请使用 `/forget <ID>`。
 
 **评测仍能召回旧记忆**
 
-本地 Qdrant 的 `delete_collection` 后立即重建可能残留旧 point；`clear_all_memory` 已改为额外遍历并按 point id 删除全部残留点。如果仍异常，可删除 `corecoder/qdrant_data/collection/long_term_memory/` 后重建。
+`run_eval.py` 会禁用长期记忆自动写入，并在启动时清理评测用户当前的 Qdrant 情节记忆；`pre_seeded_memory` 写入的 MySQL 记录也会在每轮 attempt 结束后清理。如果仍召回旧内容，请检查 MySQL 中 `user_id='eval_frontend'` 的残留 active 记录，以及 Qdrant 中该用户的旧 point。
 
 **本地模式与 Redis 模式怎么切换**
 

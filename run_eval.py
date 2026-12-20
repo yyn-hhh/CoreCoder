@@ -17,6 +17,58 @@ EVAL_DEPARTMENT_ID = "frontend"
 # 评测专用用户，长期记忆按该 user_id 物理隔离
 EVAL_USER_ID = "eval_frontend"
 
+
+def _seed_pre_seeded_memory(agent, case):
+    """为当前 attempt 写入预置结构化记忆，并刷新 Agent 的固定偏好上下文。"""
+    spec = case.get("pre_seeded_memory")
+    if not spec:
+        return None
+
+    memory_type = str(spec.get("memory_type", "")).strip().lower()
+    content = str(spec.get("content", "")).strip()
+    if memory_type not in {"semantic", "procedural"} or not content:
+        raise ValueError("pre_seeded_memory 必须包含有效的 semantic/procedural 内容")
+    if not getattr(agent.memory, "_db_available", False) or agent.memory.db is None:
+        raise RuntimeError("MySQL 不可用，无法注入预置长期记忆")
+
+    project_id = "global" if memory_type == "procedural" else agent.project_id
+    preference_id = agent.memory.db.save_preference(
+        user_id=agent.user_id,
+        category=memory_type,
+        content=content,
+        memory_type=memory_type,
+        project_id=project_id,
+    )
+
+    # Agent 初始化时只加载一次程序记忆，注入后必须主动刷新本轮固定上下文
+    agent.user_preferences_context = agent.memory.recall_procedural(agent.user_id)
+    print(
+        f"🧪 [Memory Eval] 已注入预置记忆: {preference_id} "
+        f"[{memory_type}][project={project_id}]"
+    )
+    return preference_id
+
+
+def _cleanup_pre_seeded_memory(agent, preference_id):
+    """按 ID 物理清理本轮预置记忆，防止污染后续 attempt 和用例。"""
+    if preference_id and getattr(agent.memory, "_db_available", False):
+        try:
+            with agent.memory.db.connection.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM user_preferences WHERE id=%s AND user_id=%s",
+                    (preference_id, agent.user_id),
+                )
+        except Exception as exc:
+            print(f"⚠️ [Memory Eval] 清理预置记忆失败: {exc}")
+
+    try:
+        agent.user_preferences_context = agent.memory.recall_procedural(
+            agent.user_id
+        )
+    except Exception as exc:
+        print(f"⚠️ [Memory Eval] 刷新程序记忆上下文失败: {exc}")
+
+
 def _kwargs_match(actual: dict, expected: dict) -> bool:
     """判断实际调用参数是否包含所有期望的键值对。"""
     if not expected:
@@ -224,7 +276,10 @@ def run_evaluation():
             if history:
                 agent.messages = [dict(m) for m in history]
                 agent._save_messages()
+            seeded_preference_id = None
             try:
+                # 预置记忆直接写入当前评测用户，并刷新 Agent 初始化时缓存的程序记忆
+                seeded_preference_id = _seed_pre_seeded_memory(agent, case)
                 response = agent.chat(
                     case["input"],
                     on_tool=on_tool,
@@ -234,6 +289,9 @@ def run_evaluation():
             except Exception as e:
                 response = str(e)
                 exec_status = "Failed"
+            finally:
+                # 必须在进入下一 attempt 前清理，避免预置记忆跨用例污染
+                _cleanup_pre_seeded_memory(agent, seeded_preference_id)
 
             end_time = time.time()
             used_tokens = (agent.llm.total_prompt_tokens - initial_prompt_tokens) + \
